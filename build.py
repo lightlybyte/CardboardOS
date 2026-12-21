@@ -15,14 +15,13 @@ NEEDED = ROOT / "needed"
 BUILD = ROOT / "build"
 INCLUDE = BUILD / "include"
 ISO_ROOT = BUILD / "iso_root"
+
 KERNEL = BUILD / "cardboard-kernel"
 ISO = BUILD / "CardboardOS.iso"
 STATE_FILE = BUILD / "build-state.json"
 
 KERNEL_SRC = SRC / "kmain.c"
 LINKER_SCRIPT = SRC / "linker.ld"
-
-HEADER = INCLUDE / "stdint.h"
 
 CFLAGS = [
     "-std=gnu11",
@@ -52,9 +51,10 @@ LDFLAGS = [
     "-T", str(LINKER_SCRIPT),
 ]
 
-# --------------------------------------------------
-# Utilities
-# --------------------------------------------------
+
+# ==================================================
+# UTILITIES
+# ==================================================
 
 def log(message):
     print(f"[CardboardOS] {message}")
@@ -82,27 +82,25 @@ def find_tool(name):
     path = shutil.which(name)
 
     if not path:
-        fail(f"Required tool not found in PATH: {name}")
+        fail(f"Required tool not found: {name}")
 
-    return Path(path)
+    return Path(path).resolve()
 
 
-def tool_version(path):
+def version(tool):
     try:
         result = subprocess.run(
-            [str(path), "--version"],
+            [str(tool), "--version"],
             capture_output=True,
             text=True,
             check=False
         )
-
         return result.stdout.strip() or result.stderr.strip()
-
     except Exception:
-        return str(path)
+        return str(tool)
 
 
-def sha256_file(path):
+def sha256(path):
     digest = hashlib.sha256()
 
     with open(path, "rb") as file:
@@ -119,10 +117,10 @@ def fingerprint(paths, extra=None):
         path = Path(path)
 
         if not path.is_file():
-            fail(f"Missing required file: {path}")
+            fail(f"Missing file: {path}")
 
         digest.update(str(path).encode())
-        digest.update(sha256_file(path).encode())
+        digest.update(sha256(path).encode())
 
     if extra is not None:
         digest.update(json.dumps(extra, sort_keys=True).encode())
@@ -136,7 +134,7 @@ def load_state():
 
     try:
         return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except Exception:
+    except (ValueError, OSError):
         return {}
 
 
@@ -148,53 +146,52 @@ def save_state(state):
         json.dumps(state, indent=4),
         encoding="utf-8"
     )
-
     temporary.replace(STATE_FILE)
 
 
-# --------------------------------------------------
-# Freestanding headers
-# --------------------------------------------------
+# ==================================================
+# FREESTANDING HEADERS
+# ==================================================
 
 def create_headers():
     INCLUDE.mkdir(parents=True, exist_ok=True)
 
-    HEADER.write_text(
+    (INCLUDE / "stdint.h").write_text(
         """#ifndef CARDBOARD_STDINT_H
 #define CARDBOARD_STDINT_H
 
-typedef signed char        int8_t;
-typedef unsigned char      uint8_t;
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
 
-typedef signed short       int16_t;
-typedef unsigned short     uint16_t;
+typedef signed short int16_t;
+typedef unsigned short uint16_t;
 
-typedef signed int         int32_t;
-typedef unsigned int       uint32_t;
+typedef signed int int32_t;
+typedef unsigned int uint32_t;
 
-typedef signed long long   int64_t;
+typedef signed long long int64_t;
 typedef unsigned long long uint64_t;
 
-typedef signed long        intptr_t;
-typedef unsigned long      uintptr_t;
+typedef signed long intptr_t;
+typedef unsigned long uintptr_t;
 
-#define INT8_MIN   (-128)
-#define INT8_MAX   127
-#define UINT8_MAX  255U
+#define INT8_MIN (-128)
+#define INT8_MAX 127
+#define UINT8_MAX 255U
 
-#define INT16_MIN  (-32768)
-#define INT16_MAX  32767
+#define INT16_MIN (-32768)
+#define INT16_MAX 32767
 #define UINT16_MAX 65535U
 
-#define INT32_MIN  (-2147483647 - 1)
-#define INT32_MAX  2147483647
+#define INT32_MIN (-2147483647 - 1)
+#define INT32_MAX 2147483647
 #define UINT32_MAX 4294967295U
 
-#define INT64_MIN  (-9223372036854775807LL - 1)
-#define INT64_MAX  9223372036854775807LL
+#define INT64_MIN (-9223372036854775807LL - 1)
+#define INT64_MAX 9223372036854775807LL
 #define UINT64_MAX 18446744073709551615ULL
 
-#define INTPTR_MAX  9223372036854775807L
+#define INTPTR_MAX 9223372036854775807L
 #define UINTPTR_MAX 18446744073709551615UL
 
 #endif
@@ -203,13 +200,13 @@ typedef unsigned long      uintptr_t;
     )
 
 
-# --------------------------------------------------
-# ELF validation
-# --------------------------------------------------
+# ==================================================
+# ELF VALIDATION
+# ==================================================
 
 def validate_elf(path):
-    if not path.exists():
-        fail("Kernel ELF was not produced.")
+    if not path.is_file():
+        fail("Kernel ELF was not generated.")
 
     data = path.read_bytes()
 
@@ -217,7 +214,7 @@ def validate_elf(path):
         fail("Kernel ELF is too small.")
 
     if data[:4] != b"\x7fELF":
-        fail("Kernel has an invalid ELF signature.")
+        fail("Invalid ELF signature.")
 
     if data[4] != 2:
         fail("Kernel is not ELF64.")
@@ -230,38 +227,39 @@ def validate_elf(path):
     entry = struct.unpack_from("<Q", data, 24)[0]
 
     if elf_type != 2:
-        fail("Kernel is not an ELF executable (ET_EXEC).")
+        fail("Kernel is not ET_EXEC.")
 
     if machine != 62:
         fail("Kernel is not x86-64.")
 
     if entry == 0:
-        fail("Kernel has a zero entry point.")
+        fail("Kernel entry point is zero.")
 
-    log(f"ELF validation passed. Entry: 0x{entry:016X}")
+    log(f"ELF validation passed: 0x{entry:016X}")
 
 
-# --------------------------------------------------
-# Kernel build
-# --------------------------------------------------
+# ==================================================
+# KERNEL BUILD
+# ==================================================
 
 def build_kernel(gcc, assembler, linker, state, force=False):
     for path in (KERNEL_SRC, LINKER_SCRIPT):
         if not path.is_file():
-            fail(f"Missing source file: {path}")
+            fail(f"Missing source: {path}")
 
     create_headers()
 
     assembly = BUILD / "kmain.s"
     obj = BUILD / "kmain.o"
 
-    compiler_flags = CFLAGS + ["-I", str(INCLUDE)]
+    flags = CFLAGS + ["-I", str(INCLUDE)]
 
     compile_hash = fingerprint(
-        [KERNEL_SRC, HEADER],
+        [KERNEL_SRC, INCLUDE / "stdint.h"],
         {
-            "compiler": tool_version(gcc),
-            "flags": compiler_flags,
+            "compiler": version(gcc),
+            "flags": flags,
+            "assembler": version(assembler),
         }
     )
 
@@ -273,18 +271,18 @@ def build_kernel(gcc, assembler, linker, state, force=False):
     ):
         log("Compilation is up to date.")
     else:
-        log("Compiling kmain.c to assembly...")
+        log("Compiling C to assembly...")
 
         run([
             gcc,
-            *compiler_flags,
+            *flags,
             "-S",
             KERNEL_SRC,
             "-o",
             assembly,
         ])
 
-        log("Assembling with the ELF cross-assembler...")
+        log("Assembling with x86_64-elf-as...")
 
         run([
             assembler,
@@ -300,7 +298,7 @@ def build_kernel(gcc, assembler, linker, state, force=False):
     link_hash = fingerprint(
         [obj, LINKER_SCRIPT],
         {
-            "linker": tool_version(linker),
+            "linker": version(linker),
             "flags": LDFLAGS,
         }
     )
@@ -312,7 +310,7 @@ def build_kernel(gcc, assembler, linker, state, force=False):
     ):
         log("Kernel linking is up to date.")
     else:
-        log("Linking kernel ELF...")
+        log("Linking kernel...")
 
         run([
             linker,
@@ -329,9 +327,9 @@ def build_kernel(gcc, assembler, linker, state, force=False):
     log(f"Kernel ready: {KERNEL}")
 
 
-# --------------------------------------------------
-# ISO staging
-# --------------------------------------------------
+# ==================================================
+# ISO STAGING
+# ==================================================
 
 def stage_iso():
     files = {
@@ -354,7 +352,7 @@ def stage_iso():
             ISO_ROOT / "boot" / "cardboard-kernel",
     }
 
-    for source, destination in files.items():
+    for source in files:
         if not source.is_file():
             fail(f"Missing ISO input: {source}")
 
@@ -365,18 +363,15 @@ def stage_iso():
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
 
-    log("ISO directory staged.")
+    log("ISO staging completed.")
 
 
-# --------------------------------------------------
-# ISO build
-# --------------------------------------------------
+# ==================================================
+# ISO BUILD
+# ==================================================
 
 def build_iso(xorriso, limine, state, force=False):
-    if not KERNEL.exists():
-        fail("Kernel does not exist. Build it first.")
-
-    iso_inputs = [
+    inputs = [
         NEEDED / "BOOTX64.EFI",
         NEEDED / "limine.conf",
         NEEDED / "limine-bios.sys",
@@ -386,10 +381,10 @@ def build_iso(xorriso, limine, state, force=False):
     ]
 
     iso_hash = fingerprint(
-        iso_inputs,
+        inputs,
         {
-            "xorriso": tool_version(xorriso),
-            "limine": str(limine),
+            "xorriso": version(xorriso),
+            "limine": version(limine),
         }
     )
 
@@ -408,6 +403,8 @@ def build_iso(xorriso, limine, state, force=False):
     if ISO.exists():
         ISO.unlink()
 
+    # Use relative paths from BUILD to avoid Windows
+    # absolute-path parsing problems in mkisofs mode.
     run([
         xorriso,
         "-as", "mkisofs",
@@ -424,20 +421,20 @@ def build_iso(xorriso, limine, state, force=False):
         "-efi-boot-part",
         "--efi-boot-image",
         "--protective-msdos-label",
-        "-o", ISO,
-        ISO_ROOT,
-    ])
+        "-o", ISO.name,
+        ISO_ROOT.name,
+    ], cwd=BUILD)
 
     log("Installing Limine BIOS stages...")
 
     run([
         limine,
         "bios-install",
-        ISO,
-    ])
+        ISO.name,
+    ], cwd=BUILD)
 
-    if not ISO.exists():
-        fail("ISO creation failed.")
+    if not ISO.is_file():
+        fail("ISO was not created.")
 
     state["iso"] = iso_hash
     save_state(state)
@@ -445,54 +442,54 @@ def build_iso(xorriso, limine, state, force=False):
     log(f"ISO ready: {ISO}")
 
 
-# --------------------------------------------------
-# Main
-# --------------------------------------------------
+# ==================================================
+# MAIN
+# ==================================================
 
 def main():
     parser = argparse.ArgumentParser(
         description="CardboardOS build system"
     )
 
-    modes = parser.add_mutually_exclusive_group()
+    group = parser.add_mutually_exclusive_group()
 
-    modes.add_argument(
+    group.add_argument(
         "--full",
         action="store_true",
-        help="Force a complete rebuild."
+        help="Force complete rebuild."
     )
 
-    modes.add_argument(
+    group.add_argument(
         "--incremental",
         action="store_true",
-        help="Build only changed components (default)."
+        help="Build changed components only."
     )
 
-    modes.add_argument(
+    group.add_argument(
         "--kernel-only",
         action="store_true",
-        help="Build the kernel without creating an ISO."
+        help="Build kernel without ISO."
     )
 
-    modes.add_argument(
+    group.add_argument(
         "--iso-only",
         action="store_true",
-        help="Rebuild the ISO using the existing kernel."
+        help="Rebuild ISO using existing kernel."
     )
 
-    modes.add_argument(
-        "--clean",
+    group.add_argument(
+        "--clear",
         action="store_true",
-        help="Delete build output."
+        help="Delete the entire build directory."
     )
 
     args = parser.parse_args()
 
-    if args.clean:
+    if args.clear:
         if BUILD.exists():
             shutil.rmtree(BUILD)
 
-        log("Build directory cleaned.")
+        log("Build directory cleared.")
         return
 
     BUILD.mkdir(parents=True, exist_ok=True)
@@ -515,11 +512,11 @@ def main():
             assembler,
             linker,
             state,
-            force=force,
+            force
         )
 
     if args.kernel_only:
-        log("Kernel-only build completed.")
+        log("Kernel build completed.")
         return
 
     xorriso = find_tool("xorriso")
@@ -529,7 +526,7 @@ def main():
         xorriso,
         limine,
         state,
-        force=force,
+        force
     )
 
     log("Build completed successfully.")
